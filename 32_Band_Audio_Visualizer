@@ -1,0 +1,315 @@
+/*
+32-Band Audio Visualizer adapted from working 16-band code
+Using proper logarithmic scaling, smoothing, and peak hold logic
+*/
+
+#include <arduinoFFT.h>
+#include <MD_MAX72xx.h>
+#include <SPI.h>
+#include <math.h>
+
+#define HARDWARE_TYPE MD_MAX72XX::FC16_HW
+#define MAX_DEVICES 7
+#define CS_PIN 10
+
+MD_MAX72XX disp = MD_MAX72XX(HARDWARE_TYPE, CS_PIN, MAX_DEVICES);
+ArduinoFFT<double> FFT = ArduinoFFT<double>();
+
+const uint16_t SAMPLES = 128;
+const uint32_t SAMPLING_FREQ = 38000;
+
+double realComponent[SAMPLES];
+double imagComponent[SAMPLES];
+
+const uint8_t NUM_BANDS = 32;  // Changed to 32 bands
+const double MIN_FREQ = 60.0;   // Start higher like our previous adjustment
+const double MAX_FREQ = 18000.0;
+const double FFT_BIN_WIDTH = (double)SAMPLING_FREQ / SAMPLES;
+
+uint8_t logScaleBinEdges[65];  // 32 bands * 2 + 1
+
+uint8_t peakLevels[32] = {0};
+unsigned long lastPeakUpdate[32] = {0};
+
+const double LOG_SCALE_FACTOR = 50.0;
+const double MAX_PEAK_RAW_VALUE = 200.0;  // Reduced for higher sensitivity
+const double MAX_LOG_VALUE = log10(MAX_PEAK_RAW_VALUE + 1.0) * LOG_SCALE_FACTOR;
+
+// === VISUAL ENHANCEMENT SETTINGS ===
+const int SMOOTHING_FACTOR = 3; // Higher = more smoothing (1-5)
+float smoothedLevels[32] = {0};
+
+// === HOLD TIME CONTROL VIA SWITCHES ===
+const int switchPins[4] = {2, 3, 4, 5};
+const unsigned long holdDurations[4] = {50, 75, 600, 4294967295UL};
+unsigned long currentHoldTime = holdDurations[0];
+int lastSwitchIndex = -1;
+
+// === dBA FILTER SWITCH ===
+const int dbaSwitchPin = 6;
+bool dbaEnabled = false;
+
+const float dbaWeights[NUM_BANDS] = {
+  0.3, 0.5, 0.7, 0.9, 1.0, 1.0, 1.0, 1.0,
+  1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0,
+  0.95, 0.9, 0.8, 0.7, 0.6, 0.5, 0.4, 0.3,
+  0.2, 0.15, 0.12, 0.1, 0.08, 0.06, 0.04, 0.02
+};
+
+// === DOT PEAK SWITCH ===
+const int dotPeakSwitchPin = 7;
+bool dotPeakEnabled = false;
+
+// === BAR + PEAK DOT MODE ===
+const int barPeakSwitchPin = 8;
+bool barPeakEnabled = false;
+uint8_t peakDotLevels[32] = {0};
+unsigned long lastPeakDotUpdate[32] = {0};
+const unsigned long PEAK_DOT_HOLD_TIME = 30000; // 30 seconds hold for peak dots (almost forever)
+
+void calculateLogBins() {
+  logScaleBinEdges[0] = 1;
+  logScaleBinEdges[1] = 1;
+
+  for (int i = 0; i < NUM_BANDS; i++) {
+    double upperFreq = (i == NUM_BANDS - 1) ? MAX_FREQ : MIN_FREQ * pow((MAX_FREQ / MIN_FREQ), (double)(i + 1) / NUM_BANDS);
+    uint8_t bin = round(upperFreq / FFT_BIN_WIDTH);
+    bin = constrain(bin, logScaleBinEdges[i * 2] + 1, SAMPLES / 2 - 1);
+    logScaleBinEdges[i * 2 + 2] = bin;
+    if (i * 2 + 3 < 65) logScaleBinEdges[i * 2 + 3] = bin;
+  }
+  logScaleBinEdges[NUM_BANDS * 2] = SAMPLES / 2 - 1;
+  logScaleBinEdges[NUM_BANDS * 2 - 1] = SAMPLES / 2 - 1;
+}
+
+void setup() {
+  disp.begin();
+  disp.control(MD_MAX72XX::INTENSITY, 8);
+  disp.control(MD_MAX72XX::UPDATE, MD_MAX72XX::OFF);
+  disp.clear();
+  
+  for (int i = 0; i < 4; i++) {
+    pinMode(switchPins[i], INPUT_PULLUP);
+  }
+
+  pinMode(dbaSwitchPin, INPUT_PULLUP);
+  pinMode(dotPeakSwitchPin, INPUT_PULLUP);
+  pinMode(barPeakSwitchPin, INPUT_PULLUP);
+  
+  ADCSRA = (ADCSRA & 0b11111000) | 0x04; // Slightly slower ADC for better accuracy
+
+  calculateLogBins();
+
+  // Initialize smoothed levels
+  for (int i = 0; i < 32; i++) {
+    smoothedLevels[i] = 0;
+  }
+}
+
+void updateHoldTime() {
+  int newIndex = -1;
+  for (int i = 0; i < 4; i++) {
+    if (digitalRead(switchPins[i]) == LOW) {
+      newIndex = i;
+      break;
+    }
+  }
+  if (newIndex != -1 && newIndex != lastSwitchIndex) {
+    currentHoldTime = holdDurations[newIndex];
+
+    if (lastSwitchIndex == 3 && currentHoldTime != 4294967295UL) {
+      for (int i = 0; i < NUM_BANDS; i++) {
+        peakLevels[i] = 0;
+        lastPeakUpdate[i] = millis();
+      }
+    }
+    lastSwitchIndex = newIndex;
+  }
+}
+
+void loop() {
+  updateHoldTime();
+  dbaEnabled = (digitalRead(dbaSwitchPin) == LOW);
+  dotPeakEnabled = (digitalRead(dotPeakSwitchPin) == LOW);
+  barPeakEnabled = (digitalRead(barPeakSwitchPin) == LOW);
+
+  // Precise timing for sampling
+  unsigned long period = 1000000UL / SAMPLING_FREQ;
+  for (int i = 0; i < SAMPLES; i++) {
+    unsigned long timer = micros();
+    realComponent[i] = (analogRead(A0) - 512) / 8.0;
+    imagComponent[i] = 0;
+    while (micros() - timer < period);
+  }
+
+  FFT.windowing(realComponent, SAMPLES, FFT_WIN_TYP_HAMMING, FFT_FORWARD);
+  FFT.compute(realComponent, imagComponent, SAMPLES, FFT_FORWARD);
+  FFT.complexToMagnitude(realComponent, imagComponent, SAMPLES);
+
+  unsigned long now = millis();
+
+  // Process each of the 32 bands
+  for (int band = 0; band < NUM_BANDS; band++) {
+    int binStart = logScaleBinEdges[band * 2];
+    int binEnd = (band == NUM_BANDS - 1) ? SAMPLES / 2 : logScaleBinEdges[band * 2 + 2];
+
+    double peak = 0;
+    for (int i = binStart; i < binEnd; i++) {
+      if (realComponent[i] > peak) peak = realComponent[i];
+    }
+
+    if (dbaEnabled) peak *= dbaWeights[band];
+
+    double logPeak = log10(peak + 1.0) * LOG_SCALE_FACTOR;
+    logPeak = constrain(logPeak, 0, MAX_LOG_VALUE);
+    uint8_t level = map((long)logPeak, 0, (long)MAX_LOG_VALUE, 0, 12);
+    level = constrain(level, 0, 12);
+
+    // Apply exponential smoothing for more natural movement
+    smoothedLevels[band] = (smoothedLevels[band] * (SMOOTHING_FACTOR - 1) + level) / SMOOTHING_FACTOR;
+    uint8_t smoothedLevel = round(smoothedLevels[band]);
+    smoothedLevel = constrain(smoothedLevel, 0, 12);
+
+    // Use instant level for peak detection and hold time logic
+    if (level >= peakLevels[band]) {
+      peakLevels[band] = level;
+      lastPeakUpdate[band] = now;
+    } else {
+      if (currentHoldTime != 4294967295UL && now - lastPeakUpdate[band] >= currentHoldTime && peakLevels[band] > 0) {
+        peakLevels[band]--;
+        lastPeakUpdate[band] = now;
+      }
+    }
+
+    // Handle peak dots for bar+peak mode
+    if (barPeakEnabled) {
+      if (level >= peakDotLevels[band]) {
+        peakDotLevels[band] = level;
+        lastPeakDotUpdate[band] = now;
+      } else {
+        if (now - lastPeakDotUpdate[band] >= PEAK_DOT_HOLD_TIME && peakDotLevels[band] > 0) {
+          peakDotLevels[band]--;
+          lastPeakDotUpdate[band] = now;
+        }
+      }
+    }
+  }
+
+  disp.clear();
+
+  // Display on matrices 2, 3, 5, 6 (using modules 1, 4 for extra levels)
+  for (int i = 0; i < NUM_BANDS; i++) {
+    uint8_t level = peakLevels[i];
+    uint8_t displayLevel = min(max(level, (uint8_t)round(smoothedLevels[i])), level); // Use smoothed for display, but respect peaks
+
+    // Determine which matrices to use based on frequency band
+    int mainCol, extraCol;
+    bool useRotated = false;
+    
+    if (i < 8) {
+      // Bands 0-7: Main matrix 2 (cols 16-23), Extra matrix 1 bottom (cols 8-15)
+      mainCol = 16 + (7 - i);
+      extraCol = 8 + (7 - i);
+    } else if (i < 16) {
+      // Bands 8-15: Main matrix 3 (cols 24-31), Extra matrix 1 top (cols 8-15)
+      mainCol = 24 + (7 - (i - 8));
+      extraCol = 8 + (i - 8);
+      useRotated = true;
+    } else if (i < 24) {
+      // Bands 16-23: Main matrix 5 (cols 40-47), Extra matrix 4 bottom (cols 32-39)
+      mainCol = 40 + (7 - (i - 16));
+      extraCol = 32 + (7 - (i - 16));
+    } else {
+      // Bands 24-31: Main matrix 6 (cols 48-55), Extra matrix 4 top (cols 32-39)
+      mainCol = 48 + (7 - (i - 24));
+      extraCol = 32 + (i - 24);
+      useRotated = true;
+    }
+
+    if (dotPeakEnabled) {
+      // DOT PEAK MODE - Only show single dot at peak level
+      if (level > 0) {
+        if (level <= 8) {
+          // Peak is in main matrix range (1-8)
+          int y = 7 - (level - 1);
+          disp.setPoint(y, mainCol, true);
+        } else {
+          // Peak is in extra matrix range (9-12)
+          int extraLevel = level - 8;
+          if (useRotated) {
+            // Top 4 rows, rotated orientation
+            int y = extraLevel - 1;
+            disp.setPoint(y, extraCol, true);
+          } else {
+            // Bottom 4 rows, normal orientation
+            int y = 7 - (extraLevel - 1);
+            disp.setPoint(y, extraCol, true);
+          }
+        }
+      }
+    } else if (barPeakEnabled) {
+      // BAR + PEAK DOT MODE - Show bars with separate peak dots
+      // Draw the bar first using display level (smoothed)
+      if (displayLevel > 0) {
+        int mainLevels = min(displayLevel, 8);
+        for (int y = 0; y < mainLevels; y++) {
+          disp.setPoint(7 - y, mainCol, true);
+        }
+      }
+
+      // Draw extra levels for bars
+      if (displayLevel > 8) {
+        int extraLevels = displayLevel - 8;
+        for (int y = 0; y < min(extraLevels, 4); y++) {
+          if (useRotated) {
+            disp.setPoint(y, extraCol, true);
+          } else {
+            disp.setPoint(7 - y, extraCol, true);
+          }
+        }
+      }
+
+      // Draw the peak dot (separate from bars)
+      uint8_t peakLevel = peakDotLevels[i];
+      if (peakLevel > 0) {
+        if (peakLevel <= 8) {
+          // Peak dot in main matrix
+          int y = 7 - (peakLevel - 1);
+          disp.setPoint(y, mainCol, true);
+        } else {
+          // Peak dot in extra matrix
+          int extraLevel = peakLevel - 8;
+          if (useRotated) {
+            int y = extraLevel - 1;
+            disp.setPoint(y, extraCol, true);
+          } else {
+            int y = 7 - (extraLevel - 1);
+            disp.setPoint(y, extraCol, true);
+          }
+        }
+      }
+    } else {
+      // NORMAL BAR MODE - Show full bars using display level (smoothed)
+      if (displayLevel > 0) {
+        int mainLevels = min(displayLevel, 8);
+        for (int y = 0; y < mainLevels; y++) {
+          disp.setPoint(7 - y, mainCol, true);
+        }
+      }
+
+      // Draw extra levels
+      if (displayLevel > 8) {
+        int extraLevels = displayLevel - 8;
+        for (int y = 0; y < min(extraLevels, 4); y++) {
+          if (useRotated) {
+            disp.setPoint(y, extraCol, true);
+          } else {
+            disp.setPoint(7 - y, extraCol, true);
+          }
+        }
+      }
+    }
+  }
+
+  disp.update();
+}
